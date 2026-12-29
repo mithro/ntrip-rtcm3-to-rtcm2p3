@@ -61,6 +61,13 @@ def extract_rtcm3_frames(buf: bytearray) -> list[bytes]:
         del buf[:total]
 
 
+def _message_id(frame: bytes) -> str | None:
+    """Read DF002 from a complete frame, using the same string IDs as pyrtcm."""
+    if len(frame) < 8:  # 3-byte header + at least 2 payload bytes + 3-byte CRC
+        return None
+    return str((frame[3] << 4) | (frame[4] >> 4))
+
+
 class Converter:
     """Turns an RTCM3 observation stream into RTCM 2.3 corrections."""
 
@@ -122,6 +129,11 @@ class Converter:
         self._last_type3_tow = tow
 
     def _on_obs_frame(self, frame: bytes) -> None:
+        # Skip the other constellations before decoding all their MSM cells.
+        # pyrtcm still validates the CRC of every frame we use.
+        identity = _message_id(frame)
+        if identity not in STATION_MESSAGES and identity != GPS_MSM7:
+            return
         msg = self._parse(frame)
         if msg is None:
             return
@@ -147,6 +159,8 @@ class Converter:
                             self.messages_out, len(corrections))
 
     def _on_eph_frame(self, frame: bytes) -> None:
+        if _message_id(frame) != GPS_EPHEMERIS:
+            return
         msg = self._parse(frame)
         if msg is not None and msg.identity == GPS_EPHEMERIS:
             self.gen.add_ephemeris(parse_ephemeris(msg))

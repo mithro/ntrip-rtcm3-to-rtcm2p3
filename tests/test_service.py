@@ -69,6 +69,11 @@ def _frame(payload: bytes) -> bytes:
     return bytes([0xD3, (ln >> 8) & 0x03, ln & 0xFF]) + payload + b"\x00\x00\x00"
 
 
+def _typed_frame(number: int) -> bytes:
+    # Only the first 12 bits belong to DF002. Set the next nibble too.
+    return _frame(((number << 4) | 0xA).to_bytes(2, "big"))
+
+
 def test_extract_single_frame_consumes_buffer():
     buf = bytearray(_frame(b"abcd"))
     frames = extract_rtcm3_frames(buf)
@@ -113,10 +118,39 @@ def test_converter_passthrough_publishes_rtcm3_verbatim():
     assert sub.get_nowait() == raw
 
 
+def test_converter_filters_before_decode(monkeypatch):
+    parsed = []
+    monkeypatch.setattr("rtcm3to2p3.service.RTCMReader.parse", parsed.append)
+    conv = Converter(Feed("3"), Feed("23"))
+    sub = conv.rtcm3_feed.subscribe()
+    frames = [_typed_frame(n) for n in (1005, 1087, 1077, 1097, 1117, 1127, 1006, 1019)]
+    data = b"".join(frames)
+    conv.feed_obs(data[:4])
+    assert not parsed
+    conv.feed_obs(data[4:])
+    assert parsed == [_typed_frame(n) for n in (1005, 1077, 1006)]
+    assert _drain(sub) == data
+
+    parsed.clear()
+    conv.feed_eph(data + _typed_frame(1045))
+    assert parsed == [_typed_frame(1019)]
+    assert sub.empty()
+
+
+def test_converter_skips_frames_too_short_for_a_message_number(monkeypatch):
+    parsed = []
+    monkeypatch.setattr("rtcm3to2p3.service.RTCMReader.parse", parsed.append)
+    conv = Converter(Feed("3"), Feed("23"))
+    # A one-byte payload would look like 1077 if we read into the CRC.
+    conv.feed_obs(_frame(b"") + _frame(b"\x43")[:-3] + b"\x50\x00\x00")
+    assert not parsed
+
+
 def test_converter_survives_unparseable_input():
     r3, r23 = Feed("3"), Feed("23")
     conv = Converter(r3, r23)
-    conv.feed_obs(_frame(b"\x00\x00not a real rtcm message"))  # bad CRC -> pyrtcm rejects
+    conv.feed_obs(_typed_frame(1077))  # bad CRC -> pyrtcm rejects
+    assert conv._parse_errors == 1
     assert conv.messages_out == 0  # no crash, no output
 
 
@@ -202,7 +236,7 @@ def _converter_with_msm7(tow, n=5, **kw):
     epochs = iter([tow + k for k in range(n)])
     conv._parse = lambda frame: _msm7_msg(next(epochs))
     for _ in range(n):
-        conv.feed_obs(_frame(b"x"))
+        conv.feed_obs(_typed_frame(1077))
     return conv, sub
 
 
